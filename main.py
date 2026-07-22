@@ -1,4 +1,5 @@
 import subprocess
+import os
 
 # The decky plugin module is provided by decky-loader at runtime.
 import decky
@@ -23,6 +24,13 @@ INHIBIT_CMD = [
 ]
 
 
+def _whoami():
+    try:
+        return subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+    except Exception:
+        return "?"
+
+
 def _stray_inhibitor_running():
     """True if a PreventSleep inhibitor process exists (e.g. leaked before reload)."""
     try:
@@ -40,14 +48,15 @@ def _kill_stray_inhibitors():
 
 
 class Plugin:
-    _proc = None  # subprocess.Popen holding the inhibitor, or None.
+    _proc = None       # subprocess.Popen holding the inhibitor, or None.
+    _last_error = ""   # DIAGNOSTIC: reason the last enable() failed, if any.
 
     # region lifecycle
     async def _main(self):
-        # Always start disabled after a (re)load / reboot. Clean up anything stray.
         self._proc = None
+        self._last_error = ""
         _kill_stray_inhibitors()
-        logger.info("Prevent Sleep loaded (disabled).")
+        logger.info("Prevent Sleep loaded (disabled). euid=%s user=%s", os.geteuid(), _whoami())
 
     async def _unload(self):
         logger.info("Prevent Sleep unloading - releasing inhibitor.")
@@ -60,44 +69,60 @@ class Plugin:
     # endregion
 
     # region public API
-    # Whether the keep-awake lock is currently held.
     async def is_enabled(self):
         alive = self._proc is not None and self._proc.poll() is None
         return alive or _stray_inhibitor_running()
 
-    # Acquire the keep-awake lock. Idempotent.
+    # DIAGNOSTIC status: state + why the last enable failed + runtime identity.
+    async def status(self):
+        return {
+            "enabled": await self.is_enabled(),
+            "error": self._last_error,
+            "euid": os.geteuid(),
+            "user": _whoami(),
+        }
+
     async def enable(self):
         if await self.is_enabled():
             logger.info("enable() called but inhibitor already active.")
             return True
+
+        self._last_error = ""
         try:
             self._proc = subprocess.Popen(
                 INHIBIT_CMD,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
             )
-        except FileNotFoundError:
-            logger.error("systemd-inhibit not found - cannot prevent sleep.")
+        except FileNotFoundError as err:
+            self._last_error = f"binary not found: {err}"
+            logger.error(self._last_error)
             self._proc = None
             return False
         except Exception as err:
-            logger.error("Failed to start inhibitor: %s", err)
+            self._last_error = f"spawn failed: {err!r}"
+            logger.error(self._last_error)
             self._proc = None
             return False
 
-        # Give it a moment; if it died immediately, report failure.
+        # If it survives ~0.7s the lock is held. If it exits, capture WHY.
         try:
-            self._proc.wait(timeout=0.5)
-            logger.error("Inhibitor process exited immediately (rc=%s).", self._proc.returncode)
-            self._proc = None
-            return False
+            rc = self._proc.wait(timeout=0.7)
         except subprocess.TimeoutExpired:
-            pass  # Still running - good.
+            logger.info("Prevent Sleep ENABLED (euid=%s user=%s).", os.geteuid(), _whoami())
+            return True
 
-        logger.info("Prevent Sleep ENABLED (inhibitor held).")
-        return True
+        stderr_out = ""
+        try:
+            stderr_out = (self._proc.stderr.read() or "").strip() if self._proc.stderr else ""
+        except Exception:
+            pass
+        self._last_error = f"exited rc={rc} euid={os.geteuid()} user={_whoami()} stderr={stderr_out}"
+        logger.error("Inhibitor exited early: %s", self._last_error)
+        self._proc = None
+        return False
 
-    # Release the keep-awake lock. Idempotent.
     async def disable(self):
         if self._proc is not None and self._proc.poll() is None:
             try:
@@ -110,14 +135,12 @@ class Plugin:
                 logger.error("Failed to terminate inhibitor: %s", err)
         self._proc = None
 
-        # Belt and suspenders: remove any leaked inhibitor from an earlier run.
         if _stray_inhibitor_running():
             _kill_stray_inhibitors()
 
         logger.info("Prevent Sleep DISABLED (inhibitor released).")
         return True
 
-    # Toggle and return the new state (True = keep-awake active).
     async def toggle(self):
         if await self.is_enabled():
             await self.disable()

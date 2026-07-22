@@ -83,42 +83,49 @@ function FaMugHot (props) {
 }
 
 // Backend bindings (@decky/api). Each returns its value directly, throws on error.
-const isEnabled = callable("is_enabled");
+const getStatus = callable("status");
 const enable = callable("enable");
 const disable = callable("disable");
 function Content() {
     const [loaded, setLoaded] = SP_REACT.useState(false);
     const [active, setActive] = SP_REACT.useState(false);
     const [busy, setBusy] = SP_REACT.useState(false);
+    const [error, setError] = SP_REACT.useState("");
+    const [ident, setIdent] = SP_REACT.useState("");
+    const refresh = async () => {
+        try {
+            const s = await getStatus();
+            setActive(s.enabled);
+            setError(s.error || "");
+            setIdent(`euid=${s.euid} user=${s.user}`);
+        }
+        catch (e) {
+            console.error("PreventSleep - status failed", e);
+            setError(String(e));
+        }
+    };
     SP_REACT.useEffect(() => {
-        isEnabled()
-            .then((v) => setActive(v))
-            .catch((e) => console.error("PreventSleep - is_enabled failed", e))
-            .finally(() => setLoaded(true));
+        refresh().finally(() => setLoaded(true));
     }, []);
     const onToggle = async (value) => {
         setBusy(true);
         setActive(value); // optimistic
         try {
-            const result = value ? await enable() : await disable();
-            // Sync to the real backend state (enable() can fail, e.g. no systemd-inhibit).
-            setActive(value ? result : false);
+            if (value)
+                await enable();
+            else
+                await disable();
         }
         catch (e) {
             console.error("PreventSleep - toggle failed", e);
-            // Re-read the true state on error.
-            try {
-                setActive(await isEnabled());
-            }
-            catch {
-                setActive(false);
-            }
+            setError(String(e));
         }
         finally {
+            await refresh(); // sync to the real backend state (+ show any diagnostic error)
             setBusy(false);
         }
     };
-    return (SP_JSX.jsxs(DFL.PanelSection, { title: "Prevent Sleep", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { bottomSeparator: "standard", checked: active, disabled: !loaded || busy, label: "Keep Awake", description: "Blocks auto-sleep, screen dimming and screen-off while enabled.", onChange: onToggle }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", focusable: true, children: !loaded ? "…" : active ? "Awake (sleep blocked)" : "Normal (sleep allowed)" }) })] }));
+    return (SP_JSX.jsxs(DFL.PanelSection, { title: "Prevent Sleep", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { bottomSeparator: "standard", checked: active, disabled: !loaded || busy, label: "Keep Awake", description: "Blocks auto-sleep, screen dimming and screen-off while enabled.", onChange: onToggle }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", focusable: true, children: !loaded ? "…" : active ? "Awake (sleep blocked)" : "Normal (sleep allowed)" }) }), error !== "" && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Debug error", focusable: true, padding: "none", children: error }) })), ident !== "" && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Runs as", focusable: true, padding: "none", children: ident }) }))] }));
 }
 var index = definePlugin(() => {
     return {

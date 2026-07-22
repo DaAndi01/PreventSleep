@@ -1,0 +1,5 @@
+# The Python backend must use LF line endings so it runs on the (Linux) Deck,
+# regardless of the OS the plugin is built on.
+* text=auto eol=lf
+*.py text eol=lf
+*.sh text eol=lf

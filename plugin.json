@@ -1,0 +1,11 @@
+{
+  "name": "Prevent Sleep",
+  "author": "DaAndi01",
+  "flags": ["_root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["system", "power", "root"],
+    "description": "One-tap toggle to keep the Steam Deck awake: blocks automatic sleep/suspend, screen dimming and screen-off via a systemd-inhibit lock.",
+    "image": ""
+  }
+}

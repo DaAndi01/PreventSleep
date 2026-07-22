@@ -42,8 +42,10 @@ resets the idle timer.
 ## Stack
 
 Same as the modernised TunnelDeck fork: `@decky/api` + `@decky/ui`,
-`@decky/rollup`, React 19, TypeScript 5. Flag `["_root"]` so the block inhibitor
-is held without a PolicyKit prompt. `@types/react-router@5.1.20` is a required
+`@decky/rollup`, React 19, TypeScript 5. Flag `["root"]` (the loader matches the
+exact string `"root"`; the template's `"_root"` is a disabled marker and runs
+unprivileged) so the process runs as root and logind grants the block inhibitor
+without a PolicyKit prompt. `@types/react-router@5.1.20` is a required
 devDependency or `@rollup/plugin-typescript` fails with a misleading TS6053.
 
 ## Verification

@@ -24,9 +24,28 @@ INHIBIT_CMD = [
 ]
 
 
+def _clean_env():
+    """Environment for child processes with Decky's PyInstaller library path removed.
+
+    Decky's backend is a PyInstaller bundle that sets LD_LIBRARY_PATH to its own
+    (older) bundled libraries. System binaries like `systemd-inhibit` inherit it
+    and then fail to load system libs (e.g. "OPENSSL_3.4.0 not found"). PyInstaller
+    saves the pre-bundle value in LD_LIBRARY_PATH_ORIG; restore it (or drop the var)
+    so children use the system libraries.
+    """
+    env = dict(os.environ)
+    orig = env.get("LD_LIBRARY_PATH_ORIG")
+    if orig is not None:
+        env["LD_LIBRARY_PATH"] = orig
+    else:
+        env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def _whoami():
     try:
-        return subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["id", "-un"], capture_output=True, text=True,
+                              env=_clean_env()).stdout.strip()
     except Exception:
         return "?"
 
@@ -34,7 +53,8 @@ def _whoami():
 def _stray_inhibitor_running():
     """True if a PreventSleep inhibitor process exists (e.g. leaked before reload)."""
     try:
-        return subprocess.run(["pgrep", "-f", WHO], capture_output=True).returncode == 0
+        return subprocess.run(["pgrep", "-f", WHO], capture_output=True,
+                              env=_clean_env()).returncode == 0
     except Exception as err:
         logger.error("pgrep check failed: %s", err)
         return False
@@ -42,7 +62,7 @@ def _stray_inhibitor_running():
 
 def _kill_stray_inhibitors():
     try:
-        subprocess.run(["pkill", "-f", WHO], capture_output=True)
+        subprocess.run(["pkill", "-f", WHO], capture_output=True, env=_clean_env())
     except Exception as err:
         logger.error("pkill cleanup failed: %s", err)
 
@@ -94,6 +114,7 @@ class Plugin:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=_clean_env(),
             )
         except FileNotFoundError as err:
             self._last_error = f"binary not found: {err}"

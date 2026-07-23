@@ -61,11 +61,25 @@ pnpm run build   # produces dist/index.js
 
 ## Install on the Deck
 
+`dist/index.js` is committed, so no build step is needed on the Deck. The plugin
+folder must contain `plugin.json`, `main.py`, `dist/` and `py_modules/`.
+
+**Option A — download the ZIP** (no git needed):
+
+<https://github.com/DaAndi01/PreventSleep/archive/refs/heads/main.zip>
+
+Extract it and copy the folder to `~/homebrew/plugins/Prevent Sleep` on the Deck
+(the extracted folder is named `PreventSleep-main` — rename it), then restart the
+loader:
+
+```bash
+sudo systemctl restart plugin_loader
+```
+
+**Option B — git clone:**
+
 ```bash
 cd ~/homebrew/plugins
 sudo git clone https://github.com/DaAndi01/PreventSleep.git "Prevent Sleep"
 sudo systemctl restart plugin_loader
 ```
-
-`dist/index.js` is committed, so no build step is needed on the Deck. The plugin
-folder must contain `plugin.json`, `main.py`, `dist/` and `py_modules/`.

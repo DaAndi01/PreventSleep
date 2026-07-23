@@ -1,171 +1,244 @@
-import subprocess
 import os
+import json
+import queue
+from os import path
 
 # The decky plugin module is provided by decky-loader at runtime.
 import decky
 
 logger = decky.logger
 
-# A distinctive, space-free tag so we can find/kill our own inhibitor process
-# with pgrep/pkill -f, even across a plugin reload.
-WHO = "PreventSleepDecky"
-
-# Hold a logind inhibitor lock. As long as this process lives the lock is held:
-#   idle              -> stops the idle chain (screen dim / screen-off)
-#   sleep             -> stops automatic suspend
-#   handle-lid-switch -> stops lid-triggered actions (harmless on the Deck)
-INHIBIT_CMD = [
-    "systemd-inhibit",
-    "--what=idle:sleep:handle-lid-switch",
-    "--who=" + WHO,
-    "--why=User requested keep-awake",
-    "--mode=block",
-    "sleep", "infinity",
-]
+# --- small JSON settings helper (decky's recommended settings dir) ---
+SETTINGS_PATH = path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "preventsleep.json")
 
 
-def _clean_env():
-    """Environment for child processes with Decky's PyInstaller library path removed.
-
-    Decky's backend is a PyInstaller bundle that sets LD_LIBRARY_PATH to its own
-    (older) bundled libraries. System binaries like `systemd-inhibit` inherit it
-    and then fail to load system libs (e.g. "OPENSSL_3.4.0 not found"). PyInstaller
-    saves the pre-bundle value in LD_LIBRARY_PATH_ORIG; restore it (or drop the var)
-    so children use the system libraries.
-    """
-    env = dict(os.environ)
-    orig = env.get("LD_LIBRARY_PATH_ORIG")
-    if orig is not None:
-        env["LD_LIBRARY_PATH"] = orig
-    else:
-        env.pop("LD_LIBRARY_PATH", None)
-    return env
-
-
-def _whoami():
+def _read_settings():
     try:
-        return subprocess.run(["id", "-un"], capture_output=True, text=True,
-                              env=_clean_env()).stdout.strip()
-    except Exception:
-        return "?"
-
-
-def _stray_inhibitor_running():
-    """True if a PreventSleep inhibitor process exists (e.g. leaked before reload)."""
-    try:
-        return subprocess.run(["pgrep", "-f", WHO], capture_output=True,
-                              env=_clean_env()).returncode == 0
+        with open(SETTINGS_PATH) as fh:
+            return json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return {}
     except Exception as err:
-        logger.error("pgrep check failed: %s", err)
-        return False
+        logger.error("Failed reading settings: %s", err)
+        return {}
 
 
-def _kill_stray_inhibitors():
+def _get_setting(key, default=None):
+    return _read_settings().get(key, default)
+
+
+def _set_setting(key, value):
+    data = _read_settings()
+    data[key] = value
+    os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
+    with open(SETTINGS_PATH, "w") as fh:
+        json.dump(data, fh)
+
+
+# --- session bus environment (dbus_next needs to find the user session bus) ---
+def _setup_environ():
+    uid = os.getuid()
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+
+
+_setup_environ()
+
+# dbus_next (and its vendored `x` = renamed stdlib xml) are bundled in py_modules,
+# which decky-loader adds to sys.path automatically.
+from dbus_next.aio import MessageBus
+from dbus_next import Message, MessageType
+from dbus_next.service import ServiceInterface, method
+
+bus = None
+event_queue = queue.Queue()
+
+
+class AppRequest:
+    def __init__(self, sender, cookie, application, reason):
+        self.sender = sender
+        self.cookie = cookie
+        self.application = application
+        self.reason = reason
+
+    async def is_connected(self):
+        global bus
+        message = Message(
+            destination="org.freedesktop.DBus",
+            path="/org/freedesktop/DBus",
+            interface="org.freedesktop.DBus",
+            member="GetConnectionUnixProcessID",
+            signature="s",
+            body=[self.sender],
+        )
+        reply = await bus.call(message)
+        return reply.message_type != MessageType.ERROR
+
+
+class BaseInterface(ServiceInterface):
+    # Steam itself constantly inhibits; ignore it or we would never suspend.
+    ignore_application = ["Steam", "./steamwebhelper"]
+    request_map = {}
+    cookie = 0
+
+    def __init__(self, service):
+        super().__init__(service)
+
+    async def _inhibit_impl(self, application, reason):
+        if application in BaseInterface.ignore_application:
+            return 0
+        logger.info("Inhibit from application=%s reason=%s", application, reason)
+        event_queue.put({"type": "Inhibit"})
+        sender = ServiceInterface.last_msg.sender
+        BaseInterface.cookie += 1
+        BaseInterface.request_map[BaseInterface.cookie] = AppRequest(
+            sender, BaseInterface.cookie, application, reason
+        )
+        return BaseInterface.cookie
+
+    async def _un_inhibit_impl(self, cookie):
+        if cookie == 0:
+            return
+        logger.info("UnInhibit cookie=%s", cookie)
+        if BaseInterface.request_map.pop(cookie, None) is None:
+            logger.info("cannot find cookie=%s", cookie)
+        if len(BaseInterface.request_map) == 0:
+            event_queue.put({"type": "UnInhibit"})
+
+
+class InhibitInterface(BaseInterface):
+    def __init__(self):
+        super().__init__("org.freedesktop.ScreenSaver")
+
+    @method()
+    async def Inhibit(self, application: "s", reason: "s") -> "u":
+        return await self._inhibit_impl(application, reason)
+
+    @method()
+    async def UnInhibit(self, cookie: "u"):
+        return await self._un_inhibit_impl(cookie)
+
+
+class PMInhibitInterface(BaseInterface):
+    def __init__(self):
+        super().__init__("org.freedesktop.PowerManagement.Inhibit")
+
+    @method()
+    async def Inhibit(self, application: "s", reason: "s") -> "u":
+        return await self._inhibit_impl(application, reason)
+
+    @method()
+    async def UnInhibit(self, cookie: "u"):
+        return await self._un_inhibit_impl(cookie)
+
+
+class GnomeInterface(BaseInterface):
+    def __init__(self):
+        super().__init__("org.gnome.SessionManager")
+
+    @method()
+    async def Inhibit(self, application: "s", xid: "u", reason: "s", flags: "u") -> "u":
+        return await self._inhibit_impl(application, reason)
+
+    @method()
+    async def Uninhibit(self, cookie: "u"):
+        return await self._un_inhibit_impl(cookie)
+
+
+async def stop_dbus():
+    global bus
     try:
-        subprocess.run(["pkill", "-f", WHO], capture_output=True, env=_clean_env())
-    except Exception as err:
-        logger.error("pkill cleanup failed: %s", err)
+        if bus is not None:
+            bus.disconnect()
+        bus = None
+    except Exception as e:
+        logger.info("stop_dbus error: %s", e)
+
+
+async def start_dbus():
+    global bus
+    await stop_dbus()
+    try:
+        bus = await MessageBus().connect()
+        interface = InhibitInterface()
+        pm_interface = PMInhibitInterface()
+        gnome_interface = GnomeInterface()
+        bus.export("/ScreenSaver", interface)  # vlc
+        bus.export("/org/freedesktop/ScreenSaver", interface)  # chrome
+        bus.export("/org/freedesktop/PowerManagement/Inhibit", pm_interface)  # wiliwili
+        bus.export("/org/gnome/SessionManager", gnome_interface)  # mpv + mpv_inhibit_gnome
+        await bus.request_name("org.freedesktop.PowerManagement")
+        await bus.request_name("org.freedesktop.ScreenSaver")
+        await bus.request_name("org.gnome.SessionManager")
+        logger.info("D-Bus screensaver services registered.")
+    except Exception as e:
+        logger.error("start_dbus error: %s", e)
+        bus = None
 
 
 class Plugin:
-    _proc = None       # subprocess.Popen holding the inhibitor, or None.
-    _last_error = ""   # DIAGNOSTIC: reason the last enable() failed, if any.
+    async def start_backend(self):
+        logger.info("Start backend (D-Bus screensaver services)")
+        await start_dbus()
+        return bus is not None
 
-    # region lifecycle
-    async def _main(self):
-        self._proc = None
-        self._last_error = ""
-        _kill_stray_inhibitors()
-        logger.info("Prevent Sleep loaded (disabled). euid=%s user=%s", os.geteuid(), _whoami())
-
-    async def _unload(self):
-        logger.info("Prevent Sleep unloading - releasing inhibitor.")
-        await self.disable()
-
-    async def _uninstall(self):
-        logger.info("Prevent Sleep uninstalling - releasing inhibitor.")
-        await self.disable()
-
-    # endregion
-
-    # region public API
-    async def is_enabled(self):
-        alive = self._proc is not None and self._proc.poll() is None
-        return alive or _stray_inhibitor_running()
-
-    # DIAGNOSTIC status: state + why the last enable failed + runtime identity.
-    async def status(self):
-        return {
-            "enabled": await self.is_enabled(),
-            "error": self._last_error,
-            "euid": os.geteuid(),
-            "user": _whoami(),
-        }
-
-    async def enable(self):
-        if await self.is_enabled():
-            logger.info("enable() called but inhibitor already active.")
-            return True
-
-        self._last_error = ""
-        try:
-            self._proc = subprocess.Popen(
-                INHIBIT_CMD,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=_clean_env(),
-            )
-        except FileNotFoundError as err:
-            self._last_error = f"binary not found: {err}"
-            logger.error(self._last_error)
-            self._proc = None
-            return False
-        except Exception as err:
-            self._last_error = f"spawn failed: {err!r}"
-            logger.error(self._last_error)
-            self._proc = None
-            return False
-
-        # If it survives ~0.7s the lock is held. If it exits, capture WHY.
-        try:
-            rc = self._proc.wait(timeout=0.7)
-        except subprocess.TimeoutExpired:
-            logger.info("Prevent Sleep ENABLED (euid=%s user=%s).", os.geteuid(), _whoami())
-            return True
-
-        stderr_out = ""
-        try:
-            stderr_out = (self._proc.stderr.read() or "").strip() if self._proc.stderr else ""
-        except Exception:
-            pass
-        self._last_error = f"exited rc={rc} euid={os.geteuid()} user={_whoami()} stderr={stderr_out}"
-        logger.error("Inhibitor exited early: %s", self._last_error)
-        self._proc = None
-        return False
-
-    async def disable(self):
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-                try:
-                    self._proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-            except Exception as err:
-                logger.error("Failed to terminate inhibitor: %s", err)
-        self._proc = None
-
-        if _stray_inhibitor_running():
-            _kill_stray_inhibitors()
-
-        logger.info("Prevent Sleep DISABLED (inhibitor released).")
+    async def stop_backend(self):
+        logger.info("Stop backend")
+        await stop_dbus()
+        BaseInterface.request_map.clear()
+        with event_queue.mutex:
+            event_queue.queue.clear()
         return True
 
-    async def toggle(self):
-        if await self.is_enabled():
-            await self.disable()
-            return False
-        return await self.enable()
+    async def is_running(self):
+        return bus is not None
 
-    # endregion
+    async def get_event(self):
+        global bus
+        if bus is None:
+            return []
+        res = []
+        while not event_queue.empty():
+            try:
+                res.append(event_queue.get_nowait())
+            except queue.Empty:
+                continue
+        if len(res) > 0:
+            return res
+        # Detect apps that vanished without calling UnInhibit (crash / closed).
+        cookies = list(BaseInterface.request_map.keys())
+        clear = False
+        for c in cookies:
+            try:
+                connected = await BaseInterface.request_map[c].is_connected()
+            except Exception:
+                connected = False
+            if not connected:
+                BaseInterface.request_map.pop(c, None)
+                clear = True
+        if clear and len(BaseInterface.request_map) == 0:
+            return [{"type": "UnInhibit"}]
+        return []
+
+    async def active_count(self):
+        return len(BaseInterface.request_map)
+
+    async def get_settings(self, key, defaults):
+        return _get_setting(key, defaults)
+
+    async def set_settings(self, key, value):
+        _set_setting(key, value)
+        return True
+
+    async def _main(self):
+        logger.info("Prevent Sleep loaded. euid=%s", os.geteuid())
+        # Auto-start the D-Bus services if the user left auto mode enabled.
+        if _get_setting("auto_on", False):
+            await start_dbus()
+
+    async def _unload(self):
+        logger.info("Prevent Sleep unloading.")
+        await stop_dbus()
+
+    async def _uninstall(self):
+        await stop_dbus()

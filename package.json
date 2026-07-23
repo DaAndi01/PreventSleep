@@ -1,7 +1,7 @@
 {
   "name": "preventsleep",
-  "version": "1.0.0",
-  "description": "One-tap toggle to keep the Steam Deck awake: blocks auto-sleep, screen dimming and screen-off.",
+  "version": "2.0.0",
+  "description": "Keep the Steam Deck awake: manual toggle + automatic keep-awake for video apps, via Steam's power timeouts.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

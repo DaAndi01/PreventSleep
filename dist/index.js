@@ -16,6 +16,7 @@ if (api._version != API_VERSION) {
     console.warn(`[@decky/api] Requested API version ${API_VERSION} but the running loader only supports version ${api._version}. Some features may not work.`);
 }
 const callable = api.callable;
+const toaster = api.toaster;
 const definePlugin = (fn) => {
     return (...args) => {
         return fn(...args);
@@ -78,61 +79,288 @@ function IconBase(props) {
 }
 
 // THIS FILE IS AUTO GENERATED
-function FaMugHot (props) {
-  return GenIcon({"attr":{"viewBox":"0 0 512 512"},"child":[{"tag":"path","attr":{"d":"M127.1 146.5c1.3 7.7 8 13.5 16 13.5h16.5c9.8 0 17.6-8.5 16.3-18-3.8-28.2-16.4-54.2-36.6-74.7-14.4-14.7-23.6-33.3-26.4-53.5C111.8 5.9 105 0 96.8 0H80.4C70.6 0 63 8.5 64.1 18c3.9 31.9 18 61.3 40.6 84.4 12 12.2 19.7 27.5 22.4 44.1zm112 0c1.3 7.7 8 13.5 16 13.5h16.5c9.8 0 17.6-8.5 16.3-18-3.8-28.2-16.4-54.2-36.6-74.7-14.4-14.7-23.6-33.3-26.4-53.5C223.8 5.9 217 0 208.8 0h-16.4c-9.8 0-17.5 8.5-16.3 18 3.9 31.9 18 61.3 40.6 84.4 12 12.2 19.7 27.5 22.4 44.1zM400 192H32c-17.7 0-32 14.3-32 32v192c0 53 43 96 96 96h192c53 0 96-43 96-96h16c61.8 0 112-50.2 112-112s-50.2-112-112-112zm0 160h-16v-96h16c26.5 0 48 21.5 48 48s-21.5 48-48 48z"},"child":[]}]})(props);
+function GiNightSleep (props) {
+  return GenIcon({"attr":{"viewBox":"0 0 512 512"},"child":[{"tag":"path","attr":{"d":"M294.8 26.57L238 60.37l7.8 13.17L281 52.59 270.8 118l6.3 10.6L336 93.53l-7.8-13.17-37.3 22.14L301 37.12l-6.2-10.55zM147.1 60.55A224 224 0 0 0 32 256a224 224 0 0 0 224 224 224 224 0 0 0 214.9-161.2A208 208 0 0 1 320 384a208 208 0 0 1-208-208 208 208 0 0 1 35.1-115.45zm244.5 52.05l-6.9 16.5 44.1 18.4-68.3 35.9-5.5 13.2 73.7 30.8 6.9-16.5-46.7-19.5 68.3-35.9 5.5-13.2-71.1-29.7zm-115 64l-97.8 35 8.1 22.7 60.6-21.7-35.4 97.9 6.5 18.1L320 292.4l-8.1-22.7-64.2 23 35.4-97.9-6.5-18.2z"},"child":[]}]})(props);
 }
 
-// Backend bindings (@decky/api). Each returns its value directly, throws on error.
-const getStatus = callable("status");
-const enable = callable("enable");
-const disable = callable("disable");
+// ---- backend bindings ----
+const startBackend = callable("start_backend");
+const stopBackend = callable("stop_backend");
+const getEvent = callable("get_event");
+const activeCount = callable("active_count");
+const getSetting = callable("get_settings");
+const setSetting = callable("set_settings");
+const AUTO_ON = "auto_on";
+// ---- shared state (module scope so it survives re-renders) ----
+let manualOn = false; // manual toggle, never persisted (off after reboot)
+let autoOn = false; // auto/app mode, persisted
+let appActive = false; // at least one app currently requesting inhibit
+let inhibited = false; // whether Steam timeouts are currently forced to "never"
+// ---- Steam power-setting manipulation (ported from xfangfang/DeckyInhibitScreenSaver) ----
+const findModule = (property) => {
+    return DFL.findModuleChild((m) => {
+        if (typeof m !== "object")
+            return undefined;
+        for (const prop in m) {
+            try {
+                if (m[prop][property])
+                    return m[prop];
+            }
+            catch (e) {
+                return undefined;
+            }
+        }
+    });
+};
+const SystemSleep = findModule("InitiateSleep");
+const SettingDef = {
+    battery_idle: { field: 1, wireType: 5 },
+    ac_idle: { field: 2, wireType: 5 },
+    battery_suspend: { field: 3, wireType: 5 },
+    ac_suspend: { field: 4, wireType: 5 },
+};
+const _updateSettings = async (data) => {
+    await SteamClient.System.UpdateSettings(window.btoa(data));
+};
+let updateIdleSetting = _updateSettings;
+let updateSuspendSetting = _updateSettings;
+// Protobuf-encode one setting field. wireType 0 = int32, 5 = float. value 0 = disabled.
+function genSettings(field, value) {
+    const buf = [];
+    let key = (field.field << 3) | field.wireType;
+    do {
+        let b = key & 0x7f;
+        key >>>= 7;
+        if (key)
+            b |= 0x80;
+        buf.push(b);
+    } while (key);
+    if (field.wireType === 0) {
+        do {
+            let b = value & 0x7f;
+            value >>>= 7;
+            if (value)
+                b |= 0x80;
+            buf.push(b);
+        } while (value);
+        return String.fromCharCode(...buf);
+    }
+    else if (field.wireType === 5) {
+        const valueBytes = new Uint8Array(new Float32Array([value]).buffer);
+        return String.fromCharCode(...buf, ...valueBytes);
+    }
+    else {
+        throw new Error("Unsupported wire type");
+    }
+}
+async function updateSetting(battery_idle, ac_idle, battery_suspend, ac_suspend) {
+    const _battery_idle = genSettings(SettingDef.battery_idle, battery_idle);
+    const _ac_idle = genSettings(SettingDef.ac_idle, ac_idle);
+    const _battery_suspend = genSettings(SettingDef.battery_suspend, battery_suspend);
+    const _ac_suspend = genSettings(SettingDef.ac_suspend, ac_suspend);
+    await updateIdleSetting(_battery_idle + _ac_idle);
+    await updateSuspendSetting(_battery_suspend + _ac_suspend);
+}
+// forced-suspend workaround (see xfangfang): after an app releases, the system can
+// stay awake forever; a timer suspends it if there is no controller input.
+let forcedSuspend;
+let forcedSuspendTip;
+let inputChanged = true;
+function clearSuspendTimeout() {
+    clearTimeout(forcedSuspend);
+    clearTimeout(forcedSuspendTip);
+}
+function armForcedSuspend() {
+    clearSuspendTimeout();
+    inputChanged = false;
+    forcedSuspend = setTimeout(() => {
+        forcedSuspendTip = setTimeout(() => {
+            try {
+                SystemSleep?.InitiateSleep();
+            }
+            catch (e) {
+                console.error("PreventSleep - InitiateSleep failed", e);
+            }
+        }, 5000);
+        toaster.toast({
+            title: "Prevent Sleep",
+            body: "No input detected — suspending shortly.",
+            duration: 5000,
+            icon: SP_JSX.jsx(GiNightSleep, {}),
+        });
+    }, 450000);
+}
+// Bring Steam settings in line with the desired state.
+async function applyInhibit(want, appDriven) {
+    if (want === inhibited)
+        return;
+    inhibited = want;
+    clearSuspendTimeout();
+    try {
+        if (want) {
+            await updateSetting(0, 0, 0, 0); // never dim / never suspend
+        }
+        else {
+            await updateSetting(300, 300, 600, 600); // restore defaults (5 min / 10 min)
+            if (appDriven)
+                armForcedSuspend();
+        }
+    }
+    catch (e) {
+        console.error("PreventSleep - updateSetting failed", e);
+        inhibited = !want; // let a later refresh retry
+    }
+}
+async function refresh(reason) {
+    const want = manualOn || (autoOn && appActive);
+    await applyInhibit(want, reason !== "manual");
+}
 function Content() {
     const [loaded, setLoaded] = SP_REACT.useState(false);
-    const [active, setActive] = SP_REACT.useState(false);
-    const [busy, setBusy] = SP_REACT.useState(false);
-    const [error, setError] = SP_REACT.useState("");
-    const [ident, setIdent] = SP_REACT.useState("");
-    const refresh = async () => {
-        try {
-            const s = await getStatus();
-            setActive(s.enabled);
-            setError(s.error || "");
-            setIdent(`euid=${s.euid} user=${s.user}`);
-        }
-        catch (e) {
-            console.error("PreventSleep - status failed", e);
-            setError(String(e));
-        }
-    };
+    const [manual, setManual] = SP_REACT.useState(manualOn);
+    const [auto, setAuto] = SP_REACT.useState(autoOn);
+    const [apps, setApps] = SP_REACT.useState(0);
     SP_REACT.useEffect(() => {
-        refresh().finally(() => setLoaded(true));
+        (async () => {
+            try {
+                setApps(await activeCount());
+            }
+            catch {
+                /* ignore */
+            }
+            setLoaded(true);
+        })();
     }, []);
-    const onToggle = async (value) => {
-        setBusy(true);
-        setActive(value); // optimistic
+    const onManual = async (checked) => {
+        manualOn = checked;
+        setManual(checked);
+        await refresh("manual");
+    };
+    const onAuto = async (checked) => {
+        autoOn = checked;
+        setAuto(checked);
         try {
-            if (value)
-                await enable();
+            await setSetting(AUTO_ON, checked);
+            if (checked)
+                await startBackend();
             else
-                await disable();
+                await stopBackend();
         }
         catch (e) {
-            console.error("PreventSleep - toggle failed", e);
-            setError(String(e));
+            console.error("PreventSleep - toggle auto failed", e);
         }
-        finally {
-            await refresh(); // sync to the real backend state (+ show any diagnostic error)
-            setBusy(false);
-        }
+        if (!checked)
+            appActive = false;
+        await refresh("auto");
     };
-    return (SP_JSX.jsxs(DFL.PanelSection, { title: "Prevent Sleep", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { bottomSeparator: "standard", checked: active, disabled: !loaded || busy, label: "Keep Awake", description: "Blocks auto-sleep, screen dimming and screen-off while enabled.", onChange: onToggle }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", focusable: true, children: !loaded ? "…" : active ? "Awake (sleep blocked)" : "Normal (sleep allowed)" }) }), error !== "" && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Debug error", focusable: true, padding: "none", children: error }) })), ident !== "" && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Runs as", focusable: true, padding: "none", children: ident }) }))] }));
+    return (SP_JSX.jsxs(DFL.PanelSection, { title: "Prevent Sleep", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { bottomSeparator: "standard", checked: manual, disabled: !loaded, label: "Keep Awake", description: "Manually block dimming, screen-off and suspend until turned off.", onChange: onManual }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { bottomSeparator: "standard", checked: auto, disabled: !loaded, label: "Auto: keep awake for apps", description: "Stay awake automatically while a video app (VLC, Chrome, mpv\u2026) requests it.", onChange: onAuto }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", focusable: true, children: !loaded
+                        ? "…"
+                        : inhibited
+                            ? "Awake (dim/sleep blocked)"
+                            : "Normal (sleep allowed)" }) }), auto && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Apps requesting", focusable: true, padding: "none", children: String(apps) }) }))] }));
 }
 var index = definePlugin(() => {
+    // ---- SteamClient version detection (ported from xfangfang) ----
+    let controllerHandle = null;
+    controllerHandle =
+        SteamClient.Input.RegisterForControllerStateChanges &&
+            SteamClient.Input.RegisterForControllerStateChanges((changes) => {
+                if (inputChanged)
+                    return;
+                for (const inputs of changes) {
+                    const { ulButtons, sLeftStickX, sLeftStickY, sRightStickX, sRightStickY } = inputs;
+                    if (ulButtons != 0)
+                        inputChanged = true;
+                    if (Math.abs(sLeftStickX) > 5000 ||
+                        Math.abs(sLeftStickY) > 5000 ||
+                        Math.abs(sRightStickX) > 5000 ||
+                        Math.abs(sRightStickY) > 5000) {
+                        inputChanged = true;
+                    }
+                }
+                if (inputChanged)
+                    clearSuspendTimeout();
+            });
+    if (!controllerHandle) {
+        controllerHandle = SteamClient.Input.RegisterForControllerInputMessages(() => {
+            if (inputChanged)
+                return;
+            inputChanged = true;
+            clearSuspendTimeout();
+        });
+    }
+    let suspendHandle = null;
+    suspendHandle =
+        SteamClient.System.RegisterForOnSuspendRequest &&
+            SteamClient.System.RegisterForOnSuspendRequest(clearSuspendTimeout);
+    if (!suspendHandle) {
+        suspendHandle = SteamClient.User.RegisterForPrepareForSystemSuspendProgress(clearSuspendTimeout);
+        // SteamClient023 uses new suspend settings
+        SettingDef.battery_suspend = { field: 24003, wireType: 0 };
+        SettingDef.ac_suspend = { field: 24004, wireType: 0 };
+        updateSuspendSetting = async (data) => {
+            await SteamClient.Settings.SetSetting(window.btoa(data));
+        };
+    }
+    // ---- poll the backend for app inhibit/uninhibit events ----
+    const interval = setInterval(async () => {
+        let event = [];
+        try {
+            event = await getEvent();
+        }
+        catch {
+            return;
+        }
+        if (!event || event.length === 0)
+            return;
+        for (const e of event) {
+            if (e.type === "Inhibit") {
+                appActive = true;
+            }
+            else if (e.type === "UnInhibit") {
+                appActive = false;
+            }
+        }
+        await refresh("event");
+    }, 1000);
+    // ---- restore persisted auto mode ----
+    setTimeout(async () => {
+        try {
+            const stored = await getSetting(AUTO_ON, false);
+            if (stored) {
+                autoOn = true;
+                await startBackend();
+            }
+        }
+        catch (e) {
+            console.error("PreventSleep - init failed", e);
+        }
+    }, 0);
     return {
         name: "Prevent Sleep",
         titleView: SP_JSX.jsx("div", { className: DFL.staticClasses.Title, children: "Prevent Sleep" }),
         content: SP_JSX.jsx(Content, {}),
-        icon: SP_JSX.jsx(FaMugHot, {}),
+        icon: SP_JSX.jsx(GiNightSleep, {}),
+        onDismount() {
+            if (interval)
+                clearInterval(interval);
+            try {
+                controllerHandle?.unregister();
+                suspendHandle?.unregister();
+            }
+            catch (e) {
+                /* ignore */
+            }
+            // Never leave the Deck permanently awake if the plugin unloads.
+            setTimeout(async () => {
+                try {
+                    await updateSetting(300, 300, 600, 600);
+                }
+                catch (e) {
+                    /* ignore */
+                }
+            }, 0);
+        },
     };
 });
 
